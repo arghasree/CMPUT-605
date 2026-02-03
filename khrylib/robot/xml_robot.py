@@ -8,29 +8,48 @@ from io import BytesIO
 from scipy.sparse.linalg import eigsh
 from scipy.linalg import fractional_matrix_power
 
+"""
+There are 4 classes here:
+Joint, Actuator, Geom, Body
+Each class is responsible for parsing, storing, and updating its corresponding XML node attributes.
+Robot class (in xml_robot.py) manages the overall structure and interactions among these components.
+"""
+
 
 def parse_vec(string):
+    """takes a space-separated string and converts it into a NumPy array, 
+    which is useful when reading configuration files or XML attributes. """
     return np.fromstring(string, sep=' ')
 
 def parse_fromto(string):
+    """MuJoCo convention: geometries can be defined by a "from" and "to" point ;
+    stored as six consecutive values. 
+    It splits the parsed array into two 3D vectors representing the start and end points."""
     fromto = np.fromstring(string, sep=' ')
     return fromto[:3], fromto[3:]
 
 def normalize_range(value, lb, ub):
     '''
-    linear normalize value to [-1, 1]
+    linear normalize value to [-1, 1];
+    essential for neural networks that expect normalized inputs. 
     '''
     return (value - lb) / (ub - lb) * 2 - 1
 
 def denormalize_range(value, lb, ub):
+    """converts normalized values back to their original scale, 
+    useful for converting network outputs back to physical units like joint angles or positions."""
     return (value + 1) * 0.5 * (ub - lb) + lb
 
 def vec_to_polar(v):
+    """converts a 3D vector to spherical coordinates, returning:
+    theta (polar angle from the z-axis) and phi (azimuthal angle in the xy-plane). 
+    This is particularly useful for representing directional constraints or joint axes in a rotation-invariant way. """
     phi = math.atan2(v[1], v[0])
     theta = math.acos(v[2])
     return np.array([theta, phi])
 
 def polar_to_vec(p):
+    """reconstructs a unit 3D vector from spherical coordinates using the standard physics convention."""
     v = np.zeros(3)
     v[0] = math.sin(p[0]) * math.cos(p[1])
     v[1] = math.sin(p[0]) * math.sin(p[1])
@@ -41,58 +60,89 @@ def polar_to_vec(p):
 class Joint:
 
     def __init__(self, node, body):
-        self.node = node
-        self.body = body
-        self.cfg = body.cfg
-        self.local_coord = body.local_coord
+        """initializes a joint from an XML node in a MuJoCo robot definition."""
+        # node and the body it belongs to
+        self.node = node # joint node
+        self.body = body # parent body (joint of whom this joint belongs to)
+        
+        self.cfg = body.cfg # configuration dictionary
+        self.local_coord = body.local_coord # whether positions are in local coordinates/ coordinate system mode
+        
+        # The joint's name and type (e.g., 'hinge', 'ball', 'slide') are extracted directly from the XML attributes, 
+        # which determines what kind of motion the joint allows.
         self.name = node.attrib['name']
         self.type = node.attrib['type']
         if self.type == 'hinge':
-            self.range = np.deg2rad(parse_vec(node.attrib.get('range', "-360 360")))
-        actu_node = body.tree.getroot().find("actuator").find(f'motor[@joint="{self.name}"]')
+            # extracts the angular limits from the XML. 
+            # If no range is specified, it defaults to full 360-degree rotation in both directions.
+            self.range = np.deg2rad(parse_vec(node.attrib.get('range', "-360 360"))) 
+            # the range values are converted from degrees to radians using np.deg2rad(), 
+            # since MuJoCo's XML format uses degrees but internal calculations typically use radians. 
+            # This is a common source of bugs if you forget the conversion.
+        
+        # The actuator linkage is established by searching the XML tree for a motor element that controls this joint. 
+        actu_node = body.tree.getroot().find("actuator").find(f'motor[@joint="{self.name}"]') 
         if actu_node is not None:
             self.actuator = Actuator(actu_node, self)
         else:
-            self.actuator = None
-        self.parse_param_specs()
-        self.param_inited = False
+            self.actuator = None # allows joints to be either actuated or passive.
+            # Passive joint: No control signal; Motion comes from: gravity, contact forces, coupling with other joints, momentum
+            
+        self.parse_param_specs() # tunable parameter specifications from the configuration dictionary
+        self.param_inited = False # tracks whether parameters have been initialized, preventing duplicate processing.
         # tunable parameters
-        self.pos = parse_vec(node.attrib['pos'])
+        self.pos = parse_vec(node.attrib['pos']) # Position (pos) is parsed from the XML attribute
         if self.type == 'hinge':
+            # the rotation axis is converted to polar coordinates. This polar representation (theta, phi) is more compact 
+            # and rotation-invariant than Cartesian coordinates, making it easier for neural networks to work with during morphology optimization.
             self.axis = vec_to_polar(parse_vec(node.attrib['axis']))
         if self.local_coord:
-            self.pos += body.pos
-        assert(np.all(self.pos == body.pos))
+            self.pos += body.pos # joint position is transformed from local body coordinates to global coordinates
+        assert(np.all(self.pos == body.pos)) #  joints must be positioned exactly at their parent body's origin
     
     def __repr__(self):
         return 'joint_' + self.name
 
     def parse_param_specs(self):
-        self.param_specs =  deepcopy(self.cfg['joint_params'])
+        """define what aspects of the joint can be tuned or optimized during the robot design process.
+        prepares the constraints and bounds for parameters like position, axis orientation, or other 
+        joint properties that might be modified when adding or removing limbs."""
+        self.param_specs =  deepcopy(self.cfg['joint_params']) # multiple joints might reference the same base configuration
         for name, specs in self.param_specs.items():
+            # specs is a dictionary and may contain 'lb' and 'ub' keys representing lower and upper bounds.
+            # This conversion is necessary because the normalization functions (normalize_range and denormalize_range) 
+            # expect NumPy arrays for efficient vectorized operations
             if 'lb' in specs and isinstance(specs['lb'], list):
                 specs['lb'] = np.array(specs['lb'])
             if 'ub' in specs and isinstance(specs['ub'], list):
                 specs['ub'] = np.array(specs['ub'])
 
     def sync_node(self):
+        """changes name, pos, hinge axis in the XML node to reflect current joint state."""
+        # If local_coord is True, the joint's position must be converted from global coordinates back to local body coordinates
         pos = self.pos - self.body.pos if self.local_coord else self.pos
         self.name = self.body.name + '_joint'
         self.node.attrib['name'] = self.name
         self.node.attrib['pos'] = ' '.join([f'{x:.6f}'.rstrip('0').rstrip('.') for x in pos])
+        # each coordinate to 6 decimal places using f'{x:.6f}', then strips trailing zeros with .rstrip('0') 
+        # and removes trailing decimal points with .rstrip('.'). 
+        # This prevents the XML from being cluttered with unnecessary precision like "1.500000" when "1.5" suffices. 
+        # The coordinates are then joined with spaces to create the final position string that MuJoCo expects (e.g., "0.5 0 0").
         if self.type == 'hinge':
             axis_vec = polar_to_vec(self.axis)
             self.node.attrib['axis'] = ' '.join([f'{x:.6f}'.rstrip('0').rstrip('.') for x in axis_vec])
+            
         if self.actuator is not None:
             self.actuator.sync_node()
 
     def get_params(self, param_list, get_name=False, pad_zeros=False):
-        if 'axis' in self.param_specs:
+        """extracts the joint's tunable parameters into a list"""
+        if 'axis' in self.param_specs: # whether the joint's rotation axis is a tunable parameter 
             if self.type == 'hinge':
                 if get_name:
                     param_list += ['axis_theta', 'axis_phi']
                 else:
-                    axis = normalize_range(self.axis, np.array([0, -2 * np.pi]), np.array([np.pi, 2 * np.pi]))
+                    axis = normalize_range(self.axis, np.array([0, -2 * np.pi]), np.array([np.pi, 2 * np.pi])) # normalizes them to the [-1, 1] range
                     param_list.append(axis)
             elif pad_zeros:
                 param_list.append(np.zeros(2))
@@ -122,6 +172,10 @@ class Joint:
 
 
 class Geom:
+    """
+    Geom is for geometrical elements of the robot, such as capsules or spheres. 
+    These define the physical shape and size of the robot's body parts.
+    """
 
     def __init__(self, node, body):
         self.node = node

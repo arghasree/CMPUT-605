@@ -3,6 +3,11 @@ multirun
 hyper
 pretrained_models/
 
+arghasre/*.mp4
+cmput605/
+figures/
+
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

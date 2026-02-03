@@ -30,22 +30,33 @@ class BodyGenAgent(AgentPPO):
         self.training = training
         self.device = device
         self.loss_iter = 0
-        self.setup_env()
+        self.setup_env() # initializes the simulation environment and extracts critical dimensionality 
+        # information—state dimensions, action dimensions, and skeleton-specific parameters.
+        # These dimensions are later used to size neural networks appropriately. 
+        
         self.env.seed(seed)
         self.setup_logger()
+        
+        # Neural Network and Optimization Setup
         self.setup_policy()
         self.setup_value()
         self.setup_optimizer()
+        
+        # Normalization Layers
         if self.cfg.norm_return:
+            # 3 separate RunningNorm instances track normalized returns for: 
+            # 1. design actions, 2. control actions, and 3. combined returns. 
             self.design_ret_norm = RunningNorm(1, demean=self.cfg.planner_demean, clip=False)
             self.control_ret_norm = RunningNorm(1, demean=False, clip=False)
             self.ret_norm = RunningNorm(1, demean=False, clip=False)
         else:
             self.design_ret_norm = self.control_ret_norm = self.ret_norm = None
         if cfg.uni_obs_norm:
+            # a RunningNorm instance standardizes state observations across all environment dimensions.
             self.obs_norm = RunningNorm(self.state_dim).to(self.device)
         else:
             self.obs_norm = None
+            
         if checkpoint != 0:
             self.load_checkpoint(checkpoint)
         super().__init__(env=self.env, dtype=dtype, device=device, running_state=self.running_state,
@@ -60,13 +71,16 @@ class BodyGenAgent(AgentPPO):
     def setup_env(self):
         env_class = env_dict[self.cfg.env_name]
         self.env = env = env_class(self.cfg, self)
-        self.attr_fixed_dim = env.attr_fixed_dim
-        self.attr_design_dim = env.attr_design_dim
-        self.sim_obs_dim = env.sim_obs_dim
+        self.attr_fixed_dim = env.attr_fixed_dim # immutable body attributes
+        self.attr_design_dim = env.attr_design_dim # (designable/tunable attributes)
+        self.sim_obs_dim = env.sim_obs_dim # simulation observation dimensions like joint angles and velocities
         self.state_dim = self.attr_fixed_dim + self.sim_obs_dim + self.attr_design_dim
-        self.control_action_dim = env.control_action_dim
-        self.skel_num_action = env.skel_num_action
+        self.control_action_dim = env.control_action_dim # (control actions for motor commands), 
+        self.skel_num_action = env.skel_num_action # and skel_num_action (skeleton-specific action count).
         self.action_dim = self.control_action_dim + self.attr_design_dim
+        # The action dimension is the sum of control actions and design attributes—
+        # this represents the total action space the agent must output, combining both 
+        # immediate motor control and long-term body design decisions.
         self.running_state = None
         
     def setup_logger(self):
@@ -108,18 +122,20 @@ class BodyGenAgent(AgentPPO):
             self.scheduler_value = None
 
     ## Sampling
-    def sample(self, min_batch_size, mean_action=False, render=False, nthreads=None):
+    def sample(self, min_batch_size, mean_action=False, render=False, nthreads=None): 
+        # collects experience trajectories from the environment in parallel
         if nthreads is None:
             nthreads = self.num_threads
         t_start = time.time()
 
-        to_test(*self.sample_modules)
-        if self.cfg.uni_obs_norm:
+        to_test(*self.sample_modules) # prepares neural networks for evaluation mode
+        if self.cfg.uni_obs_norm: 
+            # the normalization layer is explicitly switched to evaluation mode
             self.obs_norm.eval()
-            self.obs_norm.to('cpu')
+            self.obs_norm.to('cpu') # moves all networks to CPU for faster multi-process compatibility,
         
         with to_cpu(*self.sample_modules):
-            with torch.no_grad():
+            with torch.no_grad(): # disables gradient computation since sampling doesn't require backpropagation.
                 thread_batch_size = int(math.floor(min_batch_size / nthreads)) ## 共同采样 min_batch_size
                 queue = multiprocessing.Queue()
                 memories = [None] * nthreads
@@ -138,12 +154,14 @@ class BodyGenAgent(AgentPPO):
                 logger = self.logger_cls.merge(loggers, **self.logger_kwargs)
 
         logger.sample_time = time.time() - t_start
-        return traj_batch, logger
+        return traj_batch, logger # returning the complete trajectory batch and aggregated statistics.
 
     ## Per worker sampling
     def sample_worker(self, pid, queue, min_batch_size, mean_action, render):
         ## make seed for the worker
         if pid > 0:
+            # establishing independent random seeds for each worker (when pid > 0),
+            # ensuring different trajectories across parallel workers while maintaining reproducibility
             torch.manual_seed(torch.randint(0, 5000, (1,)) * pid)
             if hasattr(self.env, 'np_random'):
                 self.env.np_random.seed(self.env.np_random.randint(5000) * pid)
@@ -151,21 +169,33 @@ class BodyGenAgent(AgentPPO):
         memory = Memory()
         logger = self.logger_cls(**self.logger_kwargs)
 
-        while logger.num_steps < min_batch_size:
+        while logger.num_steps < min_batch_size: # memory is list of all steps till the episode ends, * min_batch_size
             state = self.env.reset()
             logger.start_episode(self.env)
         
             while True:
+                # The inner loop collects timesteps until the episode terminates. 
                 state_var = tensorfy([state])
                 
                 ## do obs norm (none-updated)
                 if self.cfg.uni_obs_norm:
                     state_var = self.normalize_observation(state_var)
+                
+                
+                # Action Selection and Environment Interaction
 
-                use_mean_action = mean_action or torch.bernoulli(torch.tensor([1 - self.noise_rate])).item()
+                use_mean_action = mean_action or torch.bernoulli(torch.tensor([1 - self.noise_rate])).item() # Bernoulli sampling with 1 - self.noise_rate probability to decide between using mean actions and sampled actions.
                 action = self.policy_net.select_action(state_var, use_mean_action).numpy().astype(np.float64)
+                # This creates a stochastic exploration strategy—even when mean_action=False, there's still a 
+                # chance of taking the mean action based on the noise rate. The policy network's select_action()
+                # method outputs three independent action distributions (control, attribute design, skeleton design) 
+                # which are assembled into a single action vector for the environment.
+                
                 next_state, env_reward, termination, truncation, info = self.env.step(action)
+                
                 # use custom or env reward
+                # reward shaping: it can override environment rewards with custom rewards, add bonus rewards for 
+                # episode completion (end_reward), and add stage-specific shifts (e.g., reward_shift during execution stages). 
                 if self.custom_reward is not None:
                     c_reward, c_info = self.custom_reward(self.env, state, action, env_reward, info)
                     reward = c_reward
@@ -183,9 +213,9 @@ class BodyGenAgent(AgentPPO):
                 logger.step(self.env, env_reward, c_reward, c_info, info)
 
                 done = (termination or truncation)
-                exp = 1 - use_mean_action
+                exp = 1 - use_mean_action # captures whether an exploratory action was taken, useful for analyzing exploration vs. exploitation behavior. 
                 
-                memory.push(state, action, termination, done, next_state, reward, exp)
+                memory.push(state, action, termination, done, next_state, reward, exp) 
 
                 if done:
                     break
@@ -309,7 +339,7 @@ class BodyGenAgent(AgentPPO):
     def update_params(self, batch):
         t0 = time.time()
         
-        to_train(*self.update_modules)
+        to_train(*self.update_modules) # This enables dropout, batch normalization updates, and gradient tracking necessary for backpropagation.
         
         states = tensorfy(batch.states, self.device)
         next_states = tensorfy(batch.next_states, self.device)
@@ -348,22 +378,24 @@ class BodyGenAgent(AgentPPO):
         return perm, LongTensor(perm).to(self.device)
 
     def update_policy(self, states, next_states, rewards, next_terminations, next_dones, actions, exps):
-        """update policy"""
+        """update policy;implements the core PPO training algorithm"""
         with to_test(*self.update_modules):
             with torch.no_grad():
                 fixed_log_probs = []
-                chunk = 10000
-                for i in range(0, len(states), chunk):
+                chunk = 10000 
+                for i in range(0, len(states), chunk): # chunked into batches of 10,000 
                     states_i = states[i:min(i + chunk, len(states))]
                     actions_i = actions[i:min(i + chunk, len(states))]
-                    fixed_log_probs_i = self.policy_net.get_log_prob(states_i, actions_i)
+                    fixed_log_probs_i = self.policy_net.get_log_prob(states_i, actions_i) # evaluates the policy network in evaluation mode (via to_test) without gradients. 
                     fixed_log_probs.append(fixed_log_probs_i)
                 fixed_log_probs = torch.cat(fixed_log_probs)
         num_state = len(states)
         
+        # These types drive downstream reward normalization and advantage calculation logic. 
         state_types = torch.tensor([item[2] for item in states], dtype=int) # [0, 1, 2] for ['skel_trans', 'attr_trans', 'execution']
         next_state_types = torch.tensor([item[2] for item in next_states], dtype=int)
         
+        # queries the value network for state values, handles terminal states specially by computing next-state values, then applies GAE
         advantages, returns = self.estimate_advantages(states, next_states, rewards, next_terminations, next_dones, state_types, next_state_types)
 
         for _ in range(self.opt_num_epochs):
@@ -388,7 +420,7 @@ class BodyGenAgent(AgentPPO):
                     ind = slice(i * self.mini_batch_size, min((i + 1) * self.mini_batch_size, num_state))
                     states_b, actions_b, advantages_b, returns_b, fixed_log_probs_b, exps_b = \
                         rnd_states[ind], rnd_actions[ind], rnd_advantages[ind], rnd_returns[ind], rnd_fixed_log_probs[ind], rnd_exps[ind]
-                    self.update_value(states_b, returns_b)
+                    self.update_value(states_b, returns_b) # The value network update minimizes (V(s)−R)^2 using supervised learning
                     surr_loss = self.ppo_loss(states_b, actions_b, advantages_b, fixed_log_probs_b)
                     self.optimizer_policy.zero_grad()
                     surr_loss.backward()
@@ -404,7 +436,7 @@ class BodyGenAgent(AgentPPO):
                 self.optimizer_policy.step()
 
     def update_value(self, states, returns):
-        """update critic"""
+        """update critic; # The critic network update minimizes (V(s)−R)^2 using supervised learning"""
         for _ in range(self.value_opt_niter):
             values_pred = self.value_net(states)
             value_loss = (values_pred - returns).pow(2).mean()

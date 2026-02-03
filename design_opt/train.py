@@ -15,7 +15,8 @@ project_path = os.getcwd()
 
 def main_loop(FLAGS):
     if FLAGS.render:
-        FLAGS.num_threads = 1
+        # If rendering is enabled, it restricts execution to a single thread for deterministic visualization
+        FLAGS.num_threads = 1 
     cfg = Config(FLAGS, project_path)
 
     dtype = torch.float64
@@ -32,9 +33,14 @@ def main_loop(FLAGS):
     agent = BodyGenAgent(cfg=cfg, dtype=dtype, device=device, seed=cfg.seed, num_threads=FLAGS.num_threads, training=True, checkpoint=start_epoch)    
 
     if FLAGS.render:
+        # In render mode, the agent performs a pre-epoch setup and samples 
+        # trajectories without updating weights—useful for visualization or evaluation. 
+        # actions are chosen by the policy network 
         agent.pre_epoch_update(start_epoch)
         agent.sample(1e8, mean_action=not FLAGS.show_noise, render=True)
     else:
+        # In training mode, the agent iterates through epochs, optimizing 
+        # its policy and saving checkpoints periodically.
         for epoch in range(start_epoch, cfg.max_epoch_num):          
             agent.optimize(epoch)
             agent.save_checkpoint(epoch)
